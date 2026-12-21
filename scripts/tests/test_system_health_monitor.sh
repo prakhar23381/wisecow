@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Black-box tests for system_health_monitor.sh (Linux only).
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 log=$(mktemp)
 fail=0
 
@@ -14,7 +14,7 @@ expect "generous thresholds -> OK" 0 $?
 
 ./system_health_monitor.sh --mem 0 --log "$log" >/dev/null
 expect "memory threshold 0 -> ALERT" 1 $?
-grep -q '\[ALERT\] Memory usage' "$log" && echo "PASS: ALERT written to log" || { echo "FAIL: no ALERT in log"; fail=1; }
+if grep -q '\[ALERT\] Memory usage' "$log"; then echo "PASS: ALERT written to log"; else echo "FAIL: no ALERT in log"; fail=1; fi
 
 ./system_health_monitor.sh --bogus >/dev/null 2>&1
 expect "unknown flag -> usage error" 2 $?
