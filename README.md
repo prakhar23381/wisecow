@@ -20,7 +20,7 @@ Accuknox DevOps Trainee practical assessment. The app is [nyrahul/wisecow](https
 ```
                  ┌──────────────────────────── kind cluster ─────────────────────────────┐
 client ─HTTPS──► │ Traefik (Ingress, TLS) ──HTTP──► Service wisecow:80 ──► Pods ×2 :4499 │
- ─HTTP─301/308► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
+ ─HTTP──301/308► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
                  │ KubeArmor (BPF-LSM): execs allowed only inside the app's process tree │
                  └───────────────────────────────────────────────────────────────────────┘
 
