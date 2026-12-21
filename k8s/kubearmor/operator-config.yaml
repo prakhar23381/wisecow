@@ -16,7 +16,7 @@ spec:
   defaultNetworkPosture: audit
   defaultVisibility: process,network
   enableStdOutLogs: false
-  enableStdOutAlerts: false
+  enableStdOutAlerts: true   # denied execs appear in the kubearmor-relay pod logs
   enableStdOutMsgs: false
   seccompEnabled: false
   alertThrottling: true

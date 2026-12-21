@@ -49,6 +49,8 @@ dump:
 	-kubectl -n wisecow describe pods
 	-kubectl -n wisecow logs -l app.kubernetes.io/name=wisecow --tail=50
 	-kubectl -n traefik logs -l app.kubernetes.io/name=traefik --tail=50
+	-kubectl get nodes -o jsonpath='{.items[0].metadata.labels}'
+	-kubectl -n kubearmor logs deploy/kubearmor-relay --tail=30
 
 # --- Optional: KubeArmor runtime security (process allowlist enforced by the kernel LSM) ---
 kubearmor:
@@ -67,10 +69,12 @@ secure:
 	$(MAKE) wait test secure-test
 
 secure-test:
-	@pod=$$(kubectl -n wisecow get pod -l app.kubernetes.io/name=wisecow -o name | head -1); \
-	  if kubectl -n wisecow exec $$pod -- ls / >/dev/null 2>&1; then echo "FAIL: ls ran inside the pod"; exit 1; fi; \
-	  if kubectl -n wisecow exec $$pod -- apt-get --version >/dev/null 2>&1; then echo "FAIL: apt-get ran"; exit 1; fi; \
-	  echo "PASS: non-allowlisted execs (ls, apt-get) are blocked by KubeArmor"
+	@pod=$$(kubectl -n wisecow get pod -l app.kubernetes.io/name=wisecow -o name | head -1); fail=0; \
+	  for cmd in "ls" "bash -c id" "perl -e 1" "cat /etc/hostname" "tini -s -- env bash -c id" "apt-get --version"; do \
+	    if kubectl -n wisecow exec $$pod -- $$cmd >/dev/null 2>&1; then echo "FAIL: '$$cmd' ran"; fail=1; \
+	    else echo "blocked: $$cmd"; fi; \
+	  done; \
+	  [ $$fail -eq 0 ] && echo "PASS: every exec outside the app's process tree is denied by KubeArmor"
 
 clean:
 	kind delete cluster --name $(CLUSTER)

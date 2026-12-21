@@ -36,8 +36,10 @@ jobs:
       - name: Validate Kubernetes manifests (kubeconform)
         run: |
           curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
-          kubectl kustomize k8s/tls | ./kubeconform -strict -summary \
+          # k8s/kubearmor includes k8s/tls and k8s/base, so this validates every manifest
+          kubectl kustomize k8s/kubearmor | ./kubeconform -strict -summary \
             -schema-location default \
+            -schema-location 'k8s/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
       - uses: actions/setup-python@v6
@@ -131,6 +133,20 @@ jobs:
 
       - name: Smoke test over HTTPS
         run: make test
+
+      # Runtime security: KubeArmor process allowlist, enforced by the runner kernel's LSM.
+      - name: Install KubeArmor
+        run: make kubearmor
+
+      - name: Enforce runtime policy and verify (app works, everything else is blocked)
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          kubectl kustomize k8s/kubearmor \
+            | sed "s#image: .*wisecow:latest#image: ${IMAGE}@${DIGEST}#" \
+            | kubectl apply -f -
+          kubectl -n wisecow rollout restart deploy/wisecow
+          make wait test secure-test
 
       - name: Debug info
         if: failure()

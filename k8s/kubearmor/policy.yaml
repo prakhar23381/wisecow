@@ -1,7 +1,16 @@
 # Least-privilege process allowlist for Wisecow (KubeArmor, Accuknox's runtime security engine).
-# Only the programs wisecow.sh actually runs may execute. With the namespace's
-# process posture set to "block", every other exec in the pod is denied by the
-# LSM (BPF-LSM or AppArmor): no shells-into-tools, no package managers, no `ls`.
+#
+# With the namespace's file posture set to "block" (see kustomization.yaml), every exec
+# that doesn't match a rule below is denied by the kernel LSM (BPF-LSM or AppArmor).
+#
+# `fromSource` ties each program to the process that legitimately starts it:
+#   tini (PID 1) -> wisecow.sh via env -> bash -> nc / cat / fortune / cowsay(perl) / ...
+# So bash, perl, cat, etc. run only inside the app's own process tree. Started any
+# other way (e.g. `kubectl exec`, where the parent is containerd-shim), they are denied.
+#
+# tini has no rule on purpose: PID 1 starts before KubeArmor attaches rules to a new
+# container, so the app still boots, while any later `kubectl exec -- tini ...`
+# (which would otherwise re-enter the allowed chain) is denied.
 apiVersion: security.kubearmor.com/v1
 kind: KubeArmorPolicy
 metadata:
@@ -16,16 +25,26 @@ spec:
       app.kubernetes.io/name: wisecow
   process:
     matchPaths:
-      - path: /usr/bin/tini              # PID 1
-      - path: /usr/bin/env               # shebang: #!/usr/bin/env bash
-      - path: /usr/bin/bash
       - path: /usr/local/bin/wisecow.sh
+        fromSource: [{path: /usr/bin/tini}]
+      - path: /usr/bin/env               # shebang: #!/usr/bin/env bash
+        fromSource: [{path: /usr/bin/tini}]
+      - path: /usr/bin/bash
+        fromSource: [{path: /usr/bin/tini}, {path: /usr/bin/env}, {path: /usr/bin/bash}]
       - path: /usr/bin/nc.openbsd        # the HTTP listener
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/bin/cat
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/bin/sleep
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/bin/rm
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/bin/mkfifo
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/games/fortune
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/games/cowsay
+        fromSource: [{path: /usr/bin/bash}]
       - path: /usr/bin/perl              # cowsay is a Perl script
+        fromSource: [{path: /usr/bin/bash}, {path: /usr/games/cowsay}]
   action: Allow
