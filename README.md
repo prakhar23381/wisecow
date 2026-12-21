@@ -11,7 +11,7 @@ Accuknox DevOps Trainee practical assessment. The app is [nyrahul/wisecow](https
 | CI: build + push the image on every commit | [`.github/workflows/ci-cd.yaml`](.github/workflows/ci-cd.yaml), jobs `lint`, `build` |
 | CD *(challenge)*: deploy after a good build | same workflow, job `deploy` |
 | TLS *(challenge)* | [`k8s/tls`](k8s/tls): cert-manager CA + Traefik Ingress, HTTP→HTTPS redirect |
-| Runtime security *(extra)* | [`k8s/kubearmor`](k8s/kubearmor): KubeArmor process allowlist, enforced by the kernel |
+| Runtime security *(extra)* | [`k8s/kubearmor`](k8s/kubearmor): KubeArmor process policy, enforced by the kernel and verified in CI |
 | Problem Statement 2 (two scripts) | [`scripts/`](scripts): system health monitor (Bash), application health checker (Python) |
 
 ## Architecture
@@ -133,9 +133,9 @@ spec:
 
 | Job | Runs on | What it does |
 |---|---|---|
-| `lint` | every push/PR | ShellCheck, Hadolint, kubeconform (incl. cert-manager CRD schemas), ruff, pytest, Bash tests |
+| `lint` | every push/PR | ShellCheck, Hadolint, kubeconform (incl. cert-manager and KubeArmor CRD schemas), ruff, pytest, Bash tests |
 | `build` | every push/PR | Buildx multi-arch build with GHA cache. On push it goes to **GHCR**, tagged `sha-<commit>`, `latest` (main) and semver (`v*` tags); PRs build without pushing |
-| `deploy` | push to `main` | Creates a kind cluster in the runner, installs Traefik + cert-manager, deploys **the exact image digest just built**, waits for rollout + certificate, then runs the HTTPS smoke test (`make test`, which uses `scripts/app_health_checker.py`) |
+| `deploy` | push to `main` | Creates a kind cluster in the runner, installs Traefik + cert-manager, deploys **the exact image digest just built**, waits for rollout + certificate, then runs the HTTPS smoke test (`make test`, which uses `scripts/app_health_checker.py`). Then installs KubeArmor, enforces the runtime policy and checks the app still works while other execs are blocked |
 
 **Why the deploy target is an ephemeral cluster:** GitHub-hosted runners can't reach a laptop cluster. A self-hosted runner on a *public* repo would let fork PRs run code on that machine, and a managed cloud cluster costs money. Deploying to a fresh cluster in every run proves the whole path (build → registry → deploy → TLS) on every commit, with results anyone can read. To deploy to a long-lived cluster instead, add a kubeconfig secret and repeat the `Deploy` step against it. The manifests and the digest-pinning step are already cluster-agnostic.
 
@@ -143,29 +143,41 @@ Only `GITHUB_TOKEN` is used: no stored secrets. Workflow permissions are least-p
 
 ## Runtime security with KubeArmor (extra)
 
-[KubeArmor](https://github.com/kubearmor/KubeArmor) enforces a **least-privilege process allowlist** on the Wisecow pods ([`k8s/kubearmor/policy.yaml`](k8s/kubearmor/policy.yaml)). Only the 12 programs `wisecow.sh` actually runs may execute: `tini`, `env`, `bash`, `nc.openbsd`, `cat`, `sleep`, `rm`, `mkfifo`, `fortune`, `cowsay`, `perl`, and the script itself. The namespace annotation `kubearmor-file-posture: block` makes every other exec a **denial**, not just a log line. KubeArmor applies the file posture to process execs as well. Enforcement happens in the kernel (BPF-LSM here; AppArmor on other nodes).
+[KubeArmor](https://github.com/kubearmor/KubeArmor) enforces a **least-privilege process policy** on the Wisecow pods ([`k8s/kubearmor/policy.yaml`](k8s/kubearmor/policy.yaml)). The namespace annotation `kubearmor-file-posture: block` makes every exec that the policy doesn't allow a **denial**, not just a log line. KubeArmor applies the file posture to process execs as well. Enforcement happens in the kernel (BPF-LSM locally and on GitHub runners; AppArmor on other nodes).
+
+The policy pins each program to the process that legitimately starts it (`fromSource`), following the app's real process tree:
+
+```
+tini (PID 1) ─► wisecow.sh ─► env ─► bash ─┬─► nc.openbsd, cat, sleep, rm, mkfifo, fortune
+                                           └─► cowsay ─► perl
+```
+
+So `bash`, `perl`, `cat` and the rest run **only inside the app's own process tree**. Started any other way, for example by `kubectl exec`, where the parent is the container runtime, they are denied. `tini` has no rule on purpose. The container's first process starts before KubeArmor attaches rules to a new container, so the app still boots, while a later `kubectl exec -- tini …` (which would otherwise re-enter the allowed chain) is denied.
 
 ```bash
 make kubearmor     # KubeArmor operator v1.7.8 + config; prints the detected enforcer
 make secure        # apply k8s/kubearmor (= k8s/tls + policy), restart pods, run HTTPS + block tests
 ```
 
-Verified on the local cluster (enforcer `bpf`):
+**Verified on every push to `main`** (CI `deploy` job, GitHub runner, enforcer `bpf`) and locally:
 
 ```console
-$ kubectl -n wisecow exec $POD -- ls /
-exec /usr/bin/ls: permission denied
-$ kubectl -n wisecow exec $POD -- bash -c id          # bash is allowed, id is not
-bash: line 1: /usr/bin/id: Permission denied
-$ kubectl -n wisecow exec $POD -- apt-get update
-exec /usr/bin/apt-get: permission denied
-$ curl --cacert ca.crt https://wisecow.local/         # the app itself: 40/40 requests OK under the policy
+$ make secure-test
+blocked: ls
+blocked: bash -c id
+blocked: perl -e 1
+blocked: cat /etc/hostname
+blocked: tini -s -- env bash -c id
+blocked: apt-get --version
+PASS: every exec outside the app's process tree is denied by KubeArmor
+$ make test        # the app itself keeps serving HTTPS under the policy (40/40 requests OK locally)
 ```
 
 Notes:
-- Pods must be created **after** KubeArmor is running, which is why `make secure` restarts the deployment.
-- `bash` and `perl` are needed by the app, so they stay allowed. An attacker who gets code execution in the pod can still use them, but can't run any other tool, install packages, or use any binary that isn't on the list. Tighter rules using `fromSource` (for example, `perl` only when started by `cowsay`) are a possible next step.
-- KubeArmor isn't part of the CI deploy job: GitHub runner kernels don't enable BPF-LSM by default. The policy is verified locally with `make secure-test`.
+- Pods must be created **after** KubeArmor is running, which is why `make secure` (and CI) restart the deployment.
+- The policy is linted in CI with a strict JSON schema exported from KubeArmor's own CRD ([`k8s/schemas/`](k8s/schemas)). A typo such as `matchPath:` fails the build.
+- Denied execs are logged as alerts by the KubeArmor relay: `kubectl -n kubearmor logs deploy/kubearmor-relay`.
+- What remains possible: code that gets execution *inside* the app's own `bash` loop (for example, through a bug in `wisecow.sh`) can still run the allowlisted programs, because that bash is the legitimate parent. The policy limits it to those 11 programs. No other tools, no package installs, no shells started from outside.
 
 ## Problem Statement 2
 
@@ -214,7 +226,8 @@ Dockerfile, .dockerignore  image
 k8s/kind-config.yaml       local/CI cluster
 k8s/base/                  Namespace, Deployment, Service
 k8s/tls/                   cert-manager issuers + Certificate, Ingress (kustomize overlay on base)
-k8s/kubearmor/             KubeArmor allowlist policy (overlay on tls) + operator config
+k8s/kubearmor/             KubeArmor process policy (overlay on tls) + operator config
+k8s/schemas/               strict JSON schema for linting KubeArmorPolicy
 .github/workflows/         CI/CD
 scripts/                   Problem Statement 2 + tests
 Makefile                   local workflow, also used by CI
