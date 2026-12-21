@@ -1,0 +1,2 @@
+ignored:
+  - DL3008   # apt version pinning: base image is the pin; Dependabot bumps it
