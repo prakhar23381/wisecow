@@ -1,4 +1,4 @@
-# Wisecow on Kubernetes: containerised, CI/CD, TLS
+# Wisecow on Kubernetes: containerised, CI/CD, TLS, runtime security
 
 [![ci-cd](https://github.com/prakhar23381/wisecow/actions/workflows/ci-cd.yaml/badge.svg)](https://github.com/prakhar23381/wisecow/actions/workflows/ci-cd.yaml)
 
@@ -13,24 +13,28 @@ Accuknox DevOps Trainee practical assessment. The app is [nyrahul/wisecow](https
 | TLS *(challenge)* | [`k8s/tls`](k8s/tls): cert-manager CA + Traefik Ingress, HTTP→HTTPS redirect |
 | Runtime security *(extra)* | [`k8s/kubearmor`](k8s/kubearmor): KubeArmor process policy, enforced by the kernel and verified in CI |
 | Problem Statement 2 (two scripts) | [`scripts/`](scripts): system health monitor (Bash), application health checker (Python) |
+| Public repository | this repo; the image is public too: `docker pull ghcr.io/prakhar23381/wisecow:latest` |
 
 ## Architecture
 
 ```
                  ┌──────────────────────────── kind cluster ─────────────────────────────┐
 client ─HTTPS──► │ Traefik (Ingress, TLS) ──HTTP──► Service wisecow:80 ──► Pods ×2 :4499 │
-   ─HTTP:80─308► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
+ ─HTTP─301/308► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
+                 │ KubeArmor (BPF-LSM): execs allowed only inside the app's process tree │
                  └───────────────────────────────────────────────────────────────────────┘
 
 push/PR ─► lint ─► build (multi-arch, push to GHCR) ─► deploy (main only: kind + Traefik + cert-manager,
-                                                        deploy by digest, HTTPS smoke test)
+                                                        deploy by digest, HTTPS smoke test,
+                                                        KubeArmor policy enforced + verified)
 ```
 
 ## Quick start (local)
 
-Needs Docker, kind, kubectl, helm and python3.
+Needs Docker (or OrbStack), kind, kubectl, helm and python3. Host ports 80 and 443 must be free.
 
 ```bash
+git clone https://github.com/prakhar23381/wisecow.git && cd wisecow
 make all        # = cluster addons load deploy test
 # or step by step:
 make cluster    # kind cluster; host ports 80/443 map to Traefik
@@ -38,14 +42,24 @@ make addons     # cert-manager v1.22.0 + Traefik chart 43.3.1 (pinned)
 make load       # docker build + kind load (no registry needed)
 make deploy     # kubectl apply -k k8s/tls, wait for rollout and certificate
 make test       # HTTPS check verified against the CA, plus HTTP→HTTPS redirect check
+# optional runtime security:
+make kubearmor  # install KubeArmor (operator v1.7.8)
+make secure     # apply the KubeArmor policy, restart pods, rerun HTTPS + block tests
 make clean      # delete the cluster
 ```
 
-Open it in a browser: add `127.0.0.1 wisecow.local` to `/etc/hosts` and trust `ca.crt` (written by `make test`). Then visit https://wisecow.local.
+**Open it in a browser:**
+
+```bash
+printf '127.0.0.1 wisecow.local\n::1 wisecow.local\n' | sudo tee -a /etc/hosts
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.crt   # macOS; ca.crt is written by `make test`
+```
+
+Then visit https://wisecow.local. The `::1` line matters on macOS: `.local` names go through Bonjour first, and without it each lookup can stall for about 5 seconds. Recreating the cluster creates a new CA, so rerun `make test` and trust the new `ca.crt`.
 
 ## Verified output
 
-Captured from a local `make all` run on 2026-12-21 (Apple Silicon, kind). The pipeline runs the same checks on every push to `main`: see the badge above or the [latest green run](https://github.com/prakhar23381/wisecow/actions/runs/50819713223).
+Captured from a local `make all` run on 2026-12-21 (Apple Silicon, kind). The pipeline runs the same checks on every push to `main`: see the badge above or an [example green run](https://github.com/prakhar23381/wisecow/actions/runs/50839620698). The KubeArmor checks are shown in [their own section](#runtime-security-with-kubearmor-extra).
 
 ```console
 $ kubectl -n wisecow get deploy,pods,svc,ingress,certificate
@@ -91,7 +105,11 @@ notAfter=Mar 21 14:10:46 2027 GMT
 
 ```bash
 docker build -t wisecow .
-docker run --rm -p 4499:4499 wisecow && curl localhost:4499
+docker run -d --rm --name wisecow -p 4499:4499 wisecow
+curl localhost:4499
+docker stop wisecow
+# or use the published multi-arch image:
+docker run -d --rm --name wisecow -p 4499:4499 ghcr.io/prakhar23381/wisecow:latest
 ```
 
 Design notes on [`Dockerfile`](Dockerfile):
@@ -100,6 +118,7 @@ Design notes on [`Dockerfile`](Dockerfile):
 - **Non-root** (UID 10001). The working dir `/app/run` is writable because the script creates a fifo in its CWD.
 - **`tini -g`** as PID 1: Bash ignores SIGTERM as PID 1, so without it every pod shutdown would wait the full grace period. With it, `docker stop` takes under a second.
 - Multi-arch (`linux/amd64`, `linux/arm64`).
+- `wisecow.sh` is **not modified**. Its bare response (`HTTP/1.1 200`, no headers) was tested through Traefik before relying on it, and it works.
 
 ## Kubernetes
 
@@ -218,6 +237,35 @@ $ ./scripts/app_health_checker.py https://example.com http://localhost:9 --inter
 
 Tests: `pytest scripts/tests` (local HTTP server returning 200/404/500, a slow endpoint, a closed port) and `bash scripts/tests/test_system_health_monitor.sh`. Both run in CI.
 
+On macOS (no `/proc`), run the monitor in a Linux container:
+
+```bash
+docker run --rm -v "$PWD/scripts:/s" ubuntu:24.04 bash /s/system_health_monitor.sh
+docker run --rm -v "$PWD/scripts:/s" -w /s ubuntu:24.04 bash tests/test_system_health_monitor.sh
+```
+
+## Known limitations and trade-offs
+
+| Item | Why it is like this |
+|---|---|
+| Wisecow serves **one connection at a time** | The upstream app's design (a single `nc` loop). Mitigated with 2 replicas and TCP probes; the app is kept unmodified on purpose. |
+| CD deploys to a **temporary kind cluster** in the runner | GitHub-hosted runners can't reach a laptop cluster, and a self-hosted runner on a public repo is unsafe. See [CI/CD](#cicd) for pointing it at a long-lived cluster. |
+| TLS uses a **private CA**, not Let's Encrypt | `wisecow.local` has no public DNS. The production issuer is shown in [TLS](#tls). |
+| Image is **~207 MB** | Debian slim + Perl (needed by `cowsay`). Alpine isn't an option without changing the app (needs OpenBSD `nc -N`). |
+| GitHub Actions are referenced by **version tag**, not commit SHA | Dependabot keeps them current; pinning to SHAs is the stricter option. |
+| No image vulnerability scan in CI | Not part of the brief. Can be added with any scanner; pin it to a commit SHA. |
+| NetworkPolicy not included | kind's default CNI doesn't enforce it, so it couldn't be verified here. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `wisecow.local` doesn't open in the browser | Add the `/etc/hosts` lines from [Quick start](#quick-start-local). `make test` works without them because it uses `--resolve`. |
+| Browser certificate warning | Trust `ca.crt` (see Quick start), or accept the warning. Firefox uses its own certificate store. |
+| `make cluster` fails on port 80/443 | Something else is listening. Free the port or change `hostPort` in [`k8s/kind-config.yaml`](k8s/kind-config.yaml). |
+| KubeArmor doesn't block anything | Pods created before KubeArmor was running aren't covered. Run `make secure` (it restarts the deployment). |
+| One `504` right after a rollout | Traefik briefly routes to a pod that is shutting down. It clears in seconds; `make test` retries. |
+
 ## Repository layout
 
 ```
@@ -231,4 +279,9 @@ k8s/schemas/               strict JSON schema for linting KubeArmorPolicy
 .github/workflows/         CI/CD
 scripts/                   Problem Statement 2 + tests
 Makefile                   local workflow, also used by CI
+LICENSE                    upstream licence
 ```
+
+## Credits
+
+The Wisecow app is by [nyrahul](https://github.com/nyrahul/wisecow) and is used unmodified. Upstream history is kept in this repo.
