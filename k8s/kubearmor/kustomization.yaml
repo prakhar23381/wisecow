@@ -1,0 +1,15 @@
+# TLS deployment + KubeArmor least-privilege policy. Needs KubeArmor installed (make kubearmor).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../tls
+  - policy.yaml
+patches:
+  - target:
+      kind: Namespace
+      name: wisecow
+    patch: |-
+      - op: add
+        path: /metadata/annotations
+        value:
+          kubearmor-file-posture: block   # KubeArmor applies the file posture to execs too: anything not allowlisted is denied

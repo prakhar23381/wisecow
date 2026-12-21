@@ -1,0 +1,31 @@
+# Least-privilege process allowlist for Wisecow (KubeArmor, Accuknox's runtime security engine).
+# Only the programs wisecow.sh actually runs may execute. With the namespace's
+# process posture set to "block", every other exec in the pod is denied by the
+# LSM (BPF-LSM or AppArmor): no shells-into-tools, no package managers, no `ls`.
+apiVersion: security.kubearmor.com/v1
+kind: KubeArmorPolicy
+metadata:
+  name: wisecow-process-allowlist
+  namespace: wisecow
+spec:
+  severity: 5
+  message: "process outside the wisecow allowlist"
+  tags: ["least-privilege", "MITRE_T1059_command_and_scripting_interpreter"]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wisecow
+  process:
+    matchPaths:
+      - path: /usr/bin/tini              # PID 1
+      - path: /usr/bin/env               # shebang: #!/usr/bin/env bash
+      - path: /usr/bin/bash
+      - path: /usr/local/bin/wisecow.sh
+      - path: /usr/bin/nc.openbsd        # the HTTP listener
+      - path: /usr/bin/cat
+      - path: /usr/bin/sleep
+      - path: /usr/bin/rm
+      - path: /usr/bin/mkfifo
+      - path: /usr/games/fortune
+      - path: /usr/games/cowsay
+      - path: /usr/bin/perl              # cowsay is a Perl script
+  action: Allow

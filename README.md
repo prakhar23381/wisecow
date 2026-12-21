@@ -11,6 +11,7 @@ Accuknox DevOps Trainee practical assessment. The app is [nyrahul/wisecow](https
 | CI: build + push the image on every commit | [`.github/workflows/ci-cd.yaml`](.github/workflows/ci-cd.yaml), jobs `lint`, `build` |
 | CD *(challenge)*: deploy after a good build | same workflow, job `deploy` |
 | TLS *(challenge)* | [`k8s/tls`](k8s/tls): cert-manager CA + Traefik Ingress, HTTP→HTTPS redirect |
+| Runtime security *(extra)* | [`k8s/kubearmor`](k8s/kubearmor): KubeArmor process allowlist, enforced by the kernel |
 | Problem Statement 2 (two scripts) | [`scripts/`](scripts): system health monitor (Bash), application health checker (Python) |
 
 ## Architecture
@@ -111,7 +112,7 @@ Design notes on [`Dockerfile`](Dockerfile):
 ## TLS
 
 - **cert-manager** bootstraps a private CA (`selfsigned-bootstrap` → `wisecow-root-ca` → ClusterIssuer `wisecow-ca`) and issues `wisecow-tls` for `wisecow.local` (ECDSA, 90 days, auto-renewed). Clients **verify** the certificate against that CA; nothing uses `curl -k`.
-- **Traefik** terminates TLS and redirects HTTP to HTTPS with a permanent `308`. Traefik was chosen because the Kubernetes project has retired ingress-nginx.
+- **Traefik** terminates TLS and redirects HTTP to HTTPS permanently (`301` for GET, `308` otherwise). Traefik was chosen because the Kubernetes project has retired ingress-nginx.
 - **Production:** on a public cluster with a real domain, swap the issuer for Let's Encrypt and change the hostname. Nothing else changes:
 
 ```yaml
@@ -139,6 +140,32 @@ spec:
 **Why the deploy target is an ephemeral cluster:** GitHub-hosted runners can't reach a laptop cluster. A self-hosted runner on a *public* repo would let fork PRs run code on that machine, and a managed cloud cluster costs money. Deploying to a fresh cluster in every run proves the whole path (build → registry → deploy → TLS) on every commit, with results anyone can read. To deploy to a long-lived cluster instead, add a kubeconfig secret and repeat the `Deploy` step against it. The manifests and the digest-pinning step are already cluster-agnostic.
 
 Only `GITHUB_TOKEN` is used: no stored secrets. Workflow permissions are least-privilege per job.
+
+## Runtime security with KubeArmor (extra)
+
+[KubeArmor](https://github.com/kubearmor/KubeArmor) enforces a **least-privilege process allowlist** on the Wisecow pods ([`k8s/kubearmor/policy.yaml`](k8s/kubearmor/policy.yaml)). Only the 12 programs `wisecow.sh` actually runs may execute: `tini`, `env`, `bash`, `nc.openbsd`, `cat`, `sleep`, `rm`, `mkfifo`, `fortune`, `cowsay`, `perl`, and the script itself. The namespace annotation `kubearmor-file-posture: block` makes every other exec a **denial**, not just a log line. KubeArmor applies the file posture to process execs as well. Enforcement happens in the kernel (BPF-LSM here; AppArmor on other nodes).
+
+```bash
+make kubearmor     # KubeArmor operator v1.7.8 + config; prints the detected enforcer
+make secure        # apply k8s/kubearmor (= k8s/tls + policy), restart pods, run HTTPS + block tests
+```
+
+Verified on the local cluster (enforcer `bpf`):
+
+```console
+$ kubectl -n wisecow exec $POD -- ls /
+exec /usr/bin/ls: permission denied
+$ kubectl -n wisecow exec $POD -- bash -c id          # bash is allowed, id is not
+bash: line 1: /usr/bin/id: Permission denied
+$ kubectl -n wisecow exec $POD -- apt-get update
+exec /usr/bin/apt-get: permission denied
+$ curl --cacert ca.crt https://wisecow.local/         # the app itself: 40/40 requests OK under the policy
+```
+
+Notes:
+- Pods must be created **after** KubeArmor is running, which is why `make secure` restarts the deployment.
+- `bash` and `perl` are needed by the app, so they stay allowed. An attacker who gets code execution in the pod can still use them, but can't run any other tool, install packages, or use any binary that isn't on the list. Tighter rules using `fromSource` (for example, `perl` only when started by `cowsay`) are a possible next step.
+- KubeArmor isn't part of the CI deploy job: GitHub runner kernels don't enable BPF-LSM by default. The policy is verified locally with `make secure-test`.
 
 ## Problem Statement 2
 
@@ -187,6 +214,7 @@ Dockerfile, .dockerignore  image
 k8s/kind-config.yaml       local/CI cluster
 k8s/base/                  Namespace, Deployment, Service
 k8s/tls/                   cert-manager issuers + Certificate, Ingress (kustomize overlay on base)
+k8s/kubearmor/             KubeArmor allowlist policy (overlay on tls) + operator config
 .github/workflows/         CI/CD
 scripts/                   Problem Statement 2 + tests
 Makefile                   local workflow, also used by CI

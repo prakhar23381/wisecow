@@ -2,7 +2,7 @@ CLUSTER ?= wisecow
 IMAGE   ?= ghcr.io/prakhar23381/wisecow
 HOST    ?= wisecow.local
 
-.PHONY: all cluster addons build load deploy wait test dump clean
+.PHONY: all cluster addons build load deploy wait test dump clean kubearmor secure secure-test
 
 all: cluster addons load deploy test
 
@@ -42,13 +42,35 @@ test:
 	python3 scripts/app_health_checker.py https://$(HOST)/ --resolve 127.0.0.1 --cacert ca.crt --retries 5
 	@code=$$(curl -s -o /dev/null -w '%{http_code}' --resolve $(HOST):80:127.0.0.1 http://$(HOST)/); \
 	  echo "http -> $$code"; case $$code in 301|302|307|308) ;; *) exit 1;; esac
-	curl -s --cacert ca.crt --resolve $(HOST):443:127.0.0.1 https://$(HOST)/
+	curl -s --retry 3 --cacert ca.crt --resolve $(HOST):443:127.0.0.1 https://$(HOST)/
 
 dump:
 	-kubectl get all,ingress,certificate -A
 	-kubectl -n wisecow describe pods
 	-kubectl -n wisecow logs -l app.kubernetes.io/name=wisecow --tail=50
 	-kubectl -n traefik logs -l app.kubernetes.io/name=traefik --tail=50
+
+# --- Optional: KubeArmor runtime security (process allowlist enforced by the kernel LSM) ---
+kubearmor:
+	helm repo add kubearmor https://kubearmor.github.io/charts --force-update
+	helm upgrade --install kubearmor-operator kubearmor/kubearmor-operator -n kubearmor --create-namespace \
+	  --version v1.7.8 --wait
+	kubectl apply -f k8s/kubearmor/operator-config.yaml
+	@echo "waiting for the KubeArmor daemon..."; \
+	  until kubectl -n kubearmor get pods -l kubearmor-app=kubearmor 2>/dev/null | grep -q Running; do sleep 5; done
+	@echo "enforcer: $$(kubectl get node -o jsonpath='{.items[0].metadata.labels.kubearmor\.io/enforcer}')"
+
+# Pods must be (re)created after KubeArmor is running for the policy to apply.
+secure:
+	kubectl apply -k k8s/kubearmor
+	kubectl -n wisecow rollout restart deploy/wisecow
+	$(MAKE) wait test secure-test
+
+secure-test:
+	@pod=$$(kubectl -n wisecow get pod -l app.kubernetes.io/name=wisecow -o name | head -1); \
+	  if kubectl -n wisecow exec $$pod -- ls / >/dev/null 2>&1; then echo "FAIL: ls ran inside the pod"; exit 1; fi; \
+	  if kubectl -n wisecow exec $$pod -- apt-get --version >/dev/null 2>&1; then echo "FAIL: apt-get ran"; exit 1; fi; \
+	  echo "PASS: non-allowlisted execs (ls, apt-get) are blocked by KubeArmor"
 
 clean:
 	kind delete cluster --name $(CLUSTER)
