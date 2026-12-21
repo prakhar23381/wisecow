@@ -18,7 +18,7 @@ Accuknox DevOps Trainee practical assessment. The app is [nyrahul/wisecow](https
 ```
                  ┌──────────────────────────── kind cluster ─────────────────────────────┐
 client ─HTTPS──► │ Traefik (Ingress, TLS) ──HTTP──► Service wisecow:80 ──► Pods ×2 :4499 │
-   ─HTTP:80─301► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
+   ─HTTP:80─308► │        ▲ cert from Secret wisecow-tls ◄── cert-manager (private CA)   │
                  └───────────────────────────────────────────────────────────────────────┘
 
 push/PR ─► lint ─► build (multi-arch, push to GHCR) ─► deploy (main only: kind + Traefik + cert-manager,
@@ -41,6 +41,50 @@ make clean      # delete the cluster
 ```
 
 Open it in a browser: add `127.0.0.1 wisecow.local` to `/etc/hosts` and trust `ca.crt` (written by `make test`). Then visit https://wisecow.local.
+
+## Verified output
+
+Captured from a local `make all` run on 2026-12-21 (Apple Silicon, kind). The pipeline runs the same checks on every push to `main`: see the badge above or the [latest green run](https://github.com/prakhar23381/wisecow/actions/runs/50819713223).
+
+```console
+$ kubectl -n wisecow get deploy,pods,svc,ingress,certificate
+NAME                      READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/wisecow   2/2     2            2           36m
+
+NAME                           READY   STATUS    RESTARTS   AGE
+pod/wisecow-5967fb4b69-jmt96   1/1     Running   0          36m
+pod/wisecow-5967fb4b69-zdfl2   1/1     Running   0          36m
+
+NAME              TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+service/wisecow   ClusterIP   10.96.194.196   <none>        80/TCP    36m
+
+NAME                                CLASS     HOSTS           ADDRESS   PORTS     AGE
+ingress.networking.k8s.io/wisecow   traefik   wisecow.local             80, 443   36m
+
+NAME                                      READY   SECRET        AGE
+certificate.cert-manager.io/wisecow-tls   True    wisecow-tls   36m
+
+$ curl --cacert ca.crt https://wisecow.local/        # TLS verified against the cluster CA
+
+<pre> ___________________________________
+/ You have literary talent that you \
+\ should take pains to develop.     /
+ -----------------------------------
+        \   ^__^
+         \  (oo)\_______
+            (__)\       )\/\
+                ||----w |
+                ||     ||</pre>
+
+$ curl -sI http://wisecow.local/ | head -2
+HTTP/1.1 308 Permanent Redirect
+Location: https://wisecow.local/
+
+$ openssl s_client -connect wisecow.local:443 -servername wisecow.local | openssl x509 -noout -subject -issuer -enddate
+subject=
+issuer=CN=wisecow-root-ca
+notAfter=Mar 21 14:10:46 2027 GMT
+```
 
 ## Docker
 
@@ -67,7 +111,7 @@ Design notes on [`Dockerfile`](Dockerfile):
 ## TLS
 
 - **cert-manager** bootstraps a private CA (`selfsigned-bootstrap` → `wisecow-root-ca` → ClusterIssuer `wisecow-ca`) and issues `wisecow-tls` for `wisecow.local` (ECDSA, 90 days, auto-renewed). Clients **verify** the certificate against that CA; nothing uses `curl -k`.
-- **Traefik** terminates TLS and redirects HTTP to HTTPS with a `301`. Traefik was chosen because the Kubernetes project has retired ingress-nginx.
+- **Traefik** terminates TLS and redirects HTTP to HTTPS with a permanent `308`. Traefik was chosen because the Kubernetes project has retired ingress-nginx.
 - **Production:** on a public cluster with a real domain, swap the issuer for Let's Encrypt and change the hostname. Nothing else changes:
 
 ```yaml
